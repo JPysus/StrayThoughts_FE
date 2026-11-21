@@ -8,11 +8,12 @@ import {
   type Post,
   type Theme,
 } from "./api";
+import strayThoughtsIcon from "./stray_thoughts_icon.svg";
 type ColorMode = "light" | "dark";
 type Page = "feed" | "about";
 
 // const thoughtEmoji = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/1f4ad.svg";
-const thoughtEmoji = "src/stray_thoughts_icon.svg";
+const thoughtEmoji = strayThoughtsIcon;
 const emojiPattern = /^(?:\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\uFE0E)?(?:\p{Emoji_Modifier})?)*|\p{Regional_Indicator}{2}|[0-9#*]\uFE0F?\u20E3)$/u;
 
 function useInitialMode(): ColorMode {
