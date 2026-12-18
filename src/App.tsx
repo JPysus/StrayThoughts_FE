@@ -1,16 +1,33 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   createPost,
+  getAccessToken,
+  getCommentedPosts,
+  getCurrentUser,
+  getMyPosts,
   getPost,
   getPublicFeed,
   getThemes,
+  login,
+  logout,
+  register,
+  votePost,
   type CreatePostInput,
+  type FeedQuery,
   type Post,
   type Theme,
+  type User,
+  type VoteValue,
 } from "./api";
 import strayThoughtsIcon from "./stray_thoughts_icon.svg";
+import AuthDialog from "./components/AuthDialog";
+import PostDetails from "./components/PostDetails";
+import ThoughtCard from "./components/ThoughtCard";
+import { normalizeAnimationName, supportedThemeAnimations } from "./components/ThemeAnimation";
+const EmojiPicker = lazy(() => import("emoji-picker-react").then((module) => ({ default: module.default })));
 type ColorMode = "light" | "dark";
-type Page = "feed" | "about";
+type Page = "feed" | "about" | "commented" | "my-posts";
 
 // const thoughtEmoji = "https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/svg/1f4ad.svg";
 const thoughtEmoji = strayThoughtsIcon;
@@ -22,61 +39,6 @@ function useInitialMode(): ColorMode {
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-function formatDate(value: string): string {
-  const date = new Date(value);
-  return Number.isNaN(date.getTime())
-    ? "just now"
-    : new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(date);
-}
-
-function postPalette(theme: Theme | null, mode: ColorMode): React.CSSProperties {
-  if (!theme) return {};
-  return {
-    "--post-bg": mode === "dark" ? theme.darkBg : theme.lightBg,
-    "--post-border": mode === "dark" ? theme.darkBorder : theme.lightBorder,
-    "--post-text": mode === "dark" ? theme.darkText : theme.lightText,
-  } as React.CSSProperties;
-}
-function decodeHtmlEntities(text: string): string {
-  if (!text || !text.includes("&")) return text;
-
-  const textarea = document.createElement("textarea");
-  textarea.innerHTML = text;
-  return textarea.value;
-}
-
-function PostCard({ post, mode, onClick, compact = false }: {
-  post: Post;
-  mode: ColorMode;
-  onClick: () => void;
-  compact?: boolean;
-}) {
-  const decodedTitle = decodeHtmlEntities(post.title);
-  const decodedBody = decodeHtmlEntities(post.body);
-  const body = compact || decodedBody.length <= 150
-    ? decodedBody
-    : `${decodedBody.slice(0, 150).trimEnd()}…`;
-
-  return (
-    <button
-      className={`thought-card ${compact ? "thought-card--compact" : ""}`}
-      style={postPalette(post.theme, mode)}
-      onClick={onClick}
-      type="button"
-    >
-      <span className="thought-card__emoji" aria-hidden="true">{post.badgeEmoji || "💭"}</span>
-      <span className="thought-card__date">{formatDate(post.createdAt)}</span>
-      <span className="thought-card__content">
-        <span className="thought-card__title">{decodedTitle}</span>
-        <span className="thought-card__body">{body}</span>
-      </span>
-      <span className="thought-card__meta">
-        <span>{post.theme?.displayName ?? "a stray thought"}</span>
-        <i className="bi bi-arrow-up-right" aria-hidden="true" />
-      </span>
-    </button>
-  );
-}
 function Modal({ title, onClose, children, className = "" }: {
   title: string;
   onClose: () => void;
@@ -105,6 +67,7 @@ function Modal({ title, onClose, children, className = "" }: {
 function App() {
   const [mode, setMode] = useState<ColorMode>(useInitialMode);
   const [page, setPage] = useState<Page>("feed");
+  const [user, setUser] = useState<User | null>(null);
   const [posts, setPosts] = useState<Post[]>([]);
   const [hasMore, setHasMore] = useState(false);
   const [nextCursor, setNextCursor] = useState<string | null>(null);
@@ -112,20 +75,50 @@ function App() {
   const [loadingFeed, setLoadingFeed] = useState(false);
   const [themes, setThemes] = useState<Theme[]>([]);
   const [themesError, setThemesError] = useState("");
+  const [authOpen, setAuthOpen] = useState(false);
+  const [authError, setAuthError] = useState("");
+  const [authBusy, setAuthBusy] = useState(false);
+  const [commentedPosts, setCommentedPosts] = useState<Post[]>([]);
+  const [commentedLoading, setCommentedLoading] = useState(false);
+  const [commentedError, setCommentedError] = useState("");
+  const [myPosts, setMyPosts] = useState<Post[]>([]);
+  const [myPostsLoading, setMyPostsLoading] = useState(false);
+  const [myPostsError, setMyPostsError] = useState("");
+  const [sort, setSort] = useState<FeedQuery["sort"]>("new");
+  const [timeframe, setTimeframe] = useState<NonNullable<FeedQuery["timeframe"]>>("week");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
   const [detail, setDetail] = useState<Post | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
   const [isPreview, setIsPreview] = useState(false);
-  const [previewMode, setPreviewMode] = useState<ColorMode>("light");
   const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [themeAnimationFilter, setThemeAnimationFilter] = useState<"static" | "animated">("static");
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [draft, setDraft] = useState<CreatePostInput>({ title: "", body: "", badgeEmoji: "", themeKey: "" });
   const [formError, setFormError] = useState("");
   const [posting, setPosting] = useState(false);
   const [notice, setNotice] = useState("");
   const loadingRef = useRef(false);
+  const feedRequestRef = useRef(0);
   const detailRequestRef = useRef(0);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const emojiPickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!emojiPickerOpen) return;
+    const dismissOutside = (event: Event) => {
+      if (event.target instanceof Node && emojiPickerRef.current?.contains(event.target)) return;
+      setEmojiPickerOpen(false);
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    return () => {
+      document.removeEventListener("pointerdown", dismissOutside);
+      document.removeEventListener("focusin", dismissOutside);
+    };
+  }, [emojiPickerOpen]);
 
   const toggleMode = useCallback(() => {
     setMode((current) => {
@@ -135,33 +128,86 @@ function App() {
     });
   }, []);
 
+  const enrichPost = useCallback((post: Post): Post => {
+    if (!post.theme) return post;
+    const listedTheme = themes.find((theme) => theme.key === post.theme?.key);
+    if (!listedTheme?.animationName || post.theme.animationName) return post;
+    return { ...post, theme: { ...post.theme, animationName: listedTheme.animationName } };
+  }, [themes]);
+
   const loadFeed = useCallback(async (cursor: string | null = null, reset = false) => {
-    if (loadingRef.current) return;
+    if (!reset && loadingRef.current) return;
+    const requestId = reset ? ++feedRequestRef.current : feedRequestRef.current;
     loadingRef.current = true;
     setLoadingFeed(true);
     setFeedError("");
     try {
-      const pageData = await getPublicFeed(cursor);
-      setPosts((current) => reset ? pageData.data : [...current, ...pageData.data]);
+      const query: FeedQuery = { cursor, sort, timeframe, from: from || undefined, to: to || undefined, pageSize: 12 };
+      const pageData = await getPublicFeed(query);
+      if (requestId !== feedRequestRef.current) return;
+      const data = pageData.data.map(enrichPost);
+      setPosts((current) => reset ? data : [...current, ...data]);
       setHasMore(pageData.hasMore);
       setNextCursor(pageData.nextCursor);
     } catch (error) {
-      setFeedError(error instanceof Error ? error.message : "The public feed could not be loaded.");
+      if (requestId !== feedRequestRef.current) return;
+      if (cursor && error instanceof ApiError && error.status === 400) {
+        try {
+          const refreshed = await getPublicFeed({ sort, timeframe, from: from || undefined, to: to || undefined, pageSize: 12 });
+          if (requestId !== feedRequestRef.current) return;
+          setPosts(refreshed.data.map(enrichPost));
+          setHasMore(refreshed.hasMore);
+          setNextCursor(refreshed.nextCursor);
+        } catch (refreshError) {
+          setFeedError(refreshError instanceof Error ? refreshError.message : "The public feed could not be loaded.");
+        }
+      } else {
+        setFeedError(error instanceof Error ? error.message : "The public feed could not be loaded.");
+      }
     } finally {
-      loadingRef.current = false;
-      setLoadingFeed(false);
+      if (requestId === feedRequestRef.current) {
+        loadingRef.current = false;
+        setLoadingFeed(false);
+      }
     }
-  }, []);
+  }, [enrichPost, from, sort, timeframe, to]);
 
   useEffect(() => {
     void loadFeed(null, true);
+  }, [loadFeed]);
+
+  useEffect(() => {
+    let active = true;
     getThemes().then((items) => {
+      if (!active) return;
       setThemes(items);
       if (items.length) setDraft((current) => current.themeKey ? current : { ...current, themeKey: items[0].key });
+      setThemesError("");
     }).catch((error: unknown) => {
-      setThemesError(error instanceof Error ? error.message : "Themes could not be loaded.");
+      if (active) setThemesError(error instanceof Error ? error.message : "Themes could not be loaded.");
     });
-  }, [loadFeed]);
+    return () => { active = false; };
+  }, [user]);
+
+  useEffect(() => {
+    if (!getAccessToken()) return;
+    getCurrentUser().then(setUser).catch((error: unknown) => {
+      setUser(null);
+      if (!(error instanceof ApiError && error.status === 401)) {
+        setNotice(error instanceof Error ? error.message : "Your session could not be restored.");
+      }
+    });
+  }, []);
+
+  useEffect(() => {
+    const expireSession = () => {
+      setUser(null);
+      setAuthOpen(false);
+      setNotice("Your session expired. Log in again to continue.");
+    };
+    window.addEventListener("stray-thoughts:auth-expired", expireSession);
+    return () => window.removeEventListener("stray-thoughts:auth-expired", expireSession);
+  }, []);
 
   useEffect(() => {
     const element = sentinelRef.current;
@@ -173,22 +219,22 @@ function App() {
     return () => observer.disconnect();
   }, [hasMore, loadFeed, nextCursor, page]);
 
-  const openPost = useCallback(async (id: string) => {
+  const openPost = useCallback(async (id: string, knownPost?: Post) => {
     const requestId = ++detailRequestRef.current;
-    setDetail(null);
+    setDetail(knownPost ?? null);
     setDetailError("");
     setDetailLoading(true);
     try {
-      const post = await getPost(id);
+      const post = enrichPost(await getPost(id));
       if (requestId === detailRequestRef.current) setDetail(post);
     } catch (error) {
-      if (requestId === detailRequestRef.current) {
+      if (requestId === detailRequestRef.current && !knownPost) {
         setDetailError(error instanceof Error ? error.message : "This thought could not be loaded.");
       }
     } finally {
       if (requestId === detailRequestRef.current) setDetailLoading(false);
     }
-  }, []);
+  }, [enrichPost]);
 
   const closeDetail = useCallback(() => {
     detailRequestRef.current += 1;
@@ -197,16 +243,119 @@ function App() {
     setDetailLoading(false);
   }, []);
 
+  const updatePost = useCallback((updated: Post) => {
+    setDetail(updated);
+    setPosts((current) => {
+      if (updated.isHiddenByUser) return current.filter((post) => post.id !== updated.id);
+      const exists = current.some((post) => post.id === updated.id);
+      return exists ? current.map((post) => post.id === updated.id ? updated : post) : [updated, ...current];
+    });
+    setCommentedPosts((current) => current.map((post) => post.id === updated.id ? updated : post));
+    setMyPosts((current) => current.map((post) => post.id === updated.id ? updated : post));
+  }, []);
+
+  const handleAuth = async (formMode: "login" | "register", username: string, password: string) => {
+    setAuthBusy(true);
+    setAuthError("");
+    try {
+      if (formMode === "register") await register(username, password);
+      setUser(await login(username, password));
+      setAuthOpen(false);
+      setNotice(formMode === "register" ? "Your account is ready. Welcome!" : `Welcome back, ${username}!`);
+      window.setTimeout(() => setNotice(""), 5000);
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Authentication failed.");
+    } finally { setAuthBusy(false); }
+  };
+
+  const handleLogout = async () => {
+    await logout();
+    setUser(null);
+    setMyPosts([]);
+    setCommentedPosts([]);
+    setPage("feed");
+    setNotice("You’ve logged out. You can still browse and post anonymously.");
+    window.setTimeout(() => setNotice(""), 5000);
+  };
+
+  const loadCommentedPosts = async () => {
+    if (!user) { setAuthOpen(true); return; }
+    setPage("commented");
+    setCommentedLoading(true);
+    setCommentedError("");
+    try {
+      const partialPosts = await getCommentedPosts();
+      const completePosts = await Promise.all(partialPosts.map((post) => getPost(post.id)));
+      setCommentedPosts(completePosts.map(enrichPost));
+    }
+    catch (error) { setCommentedError(error instanceof Error ? error.message : "Your commented posts could not be loaded."); }
+    finally { setCommentedLoading(false); }
+  };
+
+  const loadMyPosts = async () => {
+    if (!user) { setAuthOpen(true); return; }
+    setPage("my-posts");
+    setMyPostsLoading(true);
+    setMyPostsError("");
+    try {
+      const posts = await getMyPosts();
+      setMyPosts(posts.map((post) => ({ ...enrichPost(post), userId: post.userId ?? user.id })));
+    }
+    catch (error) { setMyPostsError(error instanceof Error ? error.message : "Your posts could not be loaded."); }
+    finally { setMyPostsLoading(false); }
+  };
+
+  const changeFeedVote = async (post: Post, direction: "up" | "down") => {
+    if (!user) { setAuthOpen(true); return; }
+    const next: VoteValue = post.currentUserVote === direction ? null : direction;
+    const upvoteCount = Math.max(0, (post.upvoteCount ?? 0) + (next === "up" ? 1 : 0) - (post.currentUserVote === "up" ? 1 : 0));
+    const downvoteCount = Math.max(0, (post.downvoteCount ?? 0) + (next === "down" ? 1 : 0) - (post.currentUserVote === "down" ? 1 : 0));
+    try {
+      await votePost(post.id, next);
+      const updated = { ...post, currentUserVote: next, upvoteCount, downvoteCount };
+      setPosts((current) => current.map((item) => item.id === post.id ? updated : item));
+      setMyPosts((current) => current.map((item) => item.id === post.id ? updated : item));
+      setCommentedPosts((current) => current.map((item) => item.id === post.id ? updated : item));
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        try {
+          const refreshed = await getPost(post.id);
+          setPosts((current) => current.map((item) => item.id === post.id ? refreshed : item));
+          setMyPosts((current) => current.map((item) => item.id === post.id ? refreshed : item));
+          setCommentedPosts((current) => current.map((item) => item.id === post.id ? refreshed : item));
+          setNotice("Vote status refreshed. This thought may be hidden.");
+        } catch {
+          setNotice("This thought can’t be voted on right now. It may be hidden.");
+        }
+      } else {
+        setNotice(error instanceof Error ? error.message : "Your vote could not be saved.");
+      }
+    }
+  };
+
   const openCreate = () => {
-    setDraft({ title: "", body: "", badgeEmoji: "", themeKey: themes[0]?.key ?? "" });
+    setDraft({ title: "", body: "", badgeEmoji: "", themeKey: availableThemes[0]?.key ?? "" });
     setFormError("");
     setIsPreview(false);
-    setPreviewMode("light");
+    setThemeAnimationFilter("static");
+    setEmojiPickerOpen(false);
     setPreviewExpanded(false);
     setCreateOpen(true);
   };
 
-  const selectedTheme = themes.find((theme) => theme.key === draft.themeKey) ?? null;
+  const availableThemes = useMemo(() => themes.filter((theme) => {
+    const name = normalizeAnimationName(theme.animationName);
+    const isSupported = supportedThemeAnimations.includes(name as (typeof supportedThemeAnimations)[number]);
+    return themeAnimationFilter === "animated" ? Boolean(user) && isSupported : !name;
+  }), [themeAnimationFilter, themes, user]);
+  useEffect(() => {
+    setDraft((current) => {
+      if (availableThemes.some((theme) => theme.key === current.themeKey)) return current;
+      return { ...current, themeKey: availableThemes[0]?.key ?? "" };
+    });
+  }, [availableThemes]);
+
+  const selectedTheme = availableThemes.find((theme) => theme.key === draft.themeKey) ?? null;
   const emojiIsValid = draft.badgeEmoji === "" || emojiPattern.test(draft.badgeEmoji);
   const canPreview = draft.title.trim().length > 0 &&
     draft.title.length <= 30 &&
@@ -232,36 +381,56 @@ function App() {
     setPosting(true);
     setFormError("");
     try {
-      const created = await createPost({
+      await createPost({
         title: draft.title.trim(),
         body: draft.body.trim(),
         badgeEmoji: draft.badgeEmoji,
         themeKey: selectedTheme.key,
       });
-      setPosts((current) => [{ ...created, theme: created.theme?.lightBg ? created.theme : selectedTheme }, ...current]);
       setCreateOpen(false);
       setNotice("Your thought is out in the world. Thanks for sharing!");
       window.setTimeout(() => setNotice(""), 5000);
+      void loadFeed(null, true);
     } catch (error) {
       setFormError(error instanceof Error ? error.message : "Your thought could not be posted.");
     } finally {
       setPosting(false);
     }
   };
-const renderMoodSelect = (id: string) => (
-  <div className="theme-field">
-    <label className="form-label-custom" htmlFor={id}>Pick a mood</label>
-    <select
-      id={id}
-      className="input-custom theme-select"
-      value={draft.themeKey}
-      onChange={(event) => setDraft({ ...draft, themeKey: event.target.value })}
-    >
-      <option value="" disabled>Choose a color…</option>
-      {themes.map((theme) => (
-        <option value={theme.key} key={theme.id}>{theme.displayName}</option>
-      ))}
-    </select>
+const animatedThemeAuthError = !user && themeAnimationFilter === "animated";
+const renderThemeControls = (id: string) => (
+  <div className="theme-selection-row">
+    <div className="theme-field">
+      <label className="form-label-custom" htmlFor={`${id}-animation-filter`}>Theme animation</label>
+      <select
+        id={`${id}-animation-filter`}
+        className="input-custom"
+        value={themeAnimationFilter}
+        onChange={(event) => setThemeAnimationFilter(event.target.value as "static" | "animated")}
+      >
+        <option value="static">Non-animated</option>
+        <option value="animated">Animated</option>
+      </select>
+    </div>
+    <div className="theme-field">
+      <label className="form-label-custom" htmlFor={id}>Pick a mood</label>
+      <select
+        id={id}
+        className="input-custom theme-select"
+        value={draft.themeKey}
+        disabled={animatedThemeAuthError || availableThemes.length === 0}
+        aria-describedby={animatedThemeAuthError ? `${id}-animated-auth-error` : undefined}
+        onChange={(event) => setDraft({ ...draft, themeKey: event.target.value })}
+      >
+        <option value="" disabled>{animatedThemeAuthError ? "Sign in to choose" : "Choose a color…"}</option>
+        {availableThemes.map((theme) => (
+          <option value={theme.key} key={theme.id}>{theme.displayName}</option>
+        ))}
+      </select>
+      {animatedThemeAuthError
+        ? <span id={`${id}-animated-auth-error`} className="field-error theme-access-error" role="status">Animated themes are for logged in users only.</span>
+        : availableThemes.length === 0 && <span className="field-error">No themes match this filter.</span>}
+    </div>
   </div>
 );
   return (
@@ -277,7 +446,19 @@ const renderMoodSelect = (id: string) => (
         <nav className="header-nav" aria-label="Main navigation">
           <button className={`nav-link ${page === "feed" ? "is-active" : ""}`} onClick={() => setPage("feed")}>the feed</button>
           <button className={`nav-link ${page === "about" ? "is-active" : ""}`} onClick={() => setPage("about")}>about</button>
+          {user && <button className={`nav-link ${page === "my-posts" ? "is-active" : ""}`} onClick={() => void loadMyPosts()}>my posts</button>}
+          {user && <button className={`nav-link ${page === "commented" ? "is-active" : ""}`} onClick={() => void loadCommentedPosts()}>my comments</button>}
         </nav>
+        <div className="account-actions">
+          {user ? (
+            <>
+              <span className="account-username"><i className="bi bi-person-circle" /> {user.username}</span>
+              <button className="account-button" onClick={() => void handleLogout()}>Log out</button>
+            </>
+          ) : (
+            <button className="account-button" onClick={() => { setAuthError(""); setAuthOpen(true); }}>Log in</button>
+          )}
+        </div>
         <button className="mode-toggle" aria-label={`Switch to ${mode === "light" ? "dark" : "light"} mode`} onClick={toggleMode}>
           <i className={`bi ${mode === "light" ? "bi-moon-stars-fill" : "bi-sun-fill"}`} aria-hidden="true" />
           <span>{mode === "light" ? "night mode" : "day mode"}</span>
@@ -304,9 +485,39 @@ const renderMoodSelect = (id: string) => (
 
           <div className="feed-heading">
             <div>
+              <span className="eyebrow">A GENTLE SCROLL</span>
+              <h2>Fresh from the brain <span>🧠</span></h2>
               <span className="feed-heading__note"><span className="online-dot" /> anonymous thoughts </span>
             </div>
           </div>
+
+          <section className="feed-filters" aria-label="Feed filters">
+            <label>Sort by
+              <select value={sort} onChange={(event) => setSort(event.target.value as FeedQuery["sort"])}>
+                <option value="new">New</option>
+                <option value="oldest">Oldest</option>
+                <option value="top-voted">Top Voted</option>
+                <option value="most-downvoted">Most Downvoted</option>
+              </select>
+            </label>
+            {(sort === "top-voted" || sort === "most-downvoted") && (
+              <label>Timeframe
+                <select value={timeframe} onChange={(event) => setTimeframe(event.target.value as NonNullable<FeedQuery["timeframe"]>)}>
+                  <option value="day">Today</option>
+                  <option value="week">This week</option>
+                  <option value="month">This month</option>
+                  <option value="year">This year</option>
+                  <option value="all-time">All time</option>
+                </select>
+              </label>
+            )}
+            <label>From
+              <input aria-label="From date" type="date" value={from} max={to || undefined} onChange={(event) => setFrom(event.target.value)} />
+            </label>
+            <label>To
+              <input aria-label="To date" type="date" value={to} min={from || undefined} onChange={(event) => setTo(event.target.value)} />
+            </label>
+          </section>
 
           {feedError && (
             <div className="alert-card" role="alert">
@@ -327,7 +538,15 @@ const renderMoodSelect = (id: string) => (
 
           <section className="thought-grid" aria-label="Public thoughts">
             {posts.map((post) => (
-              <PostCard key={post.id} post={post} mode={mode} onClick={() => void openPost(post.id)} />
+              <div className="post-card-wrap" key={post.id}>
+                <ThoughtCard
+                  post={post}
+                  mode={mode}
+                  onOpen={() => void openPost(post.id)}
+                  onVote={(direction) => void changeFeedVote(post, direction)}
+                  onComments={() => void openPost(post.id)}
+                />
+              </div>
             ))}
             {loadingFeed && Array.from({ length: posts.length ? 3 : 6 }, (_, index) => (
               <div className="thought-skeleton" key={`skeleton-${index}`} aria-hidden="true">
@@ -343,6 +562,40 @@ const renderMoodSelect = (id: string) => (
               </button>
             </div>
           )}
+        </main>
+      ) : page === "commented" ? (
+        <main className="main-content commented-page">
+          <div className="feed-heading">
+            <div><span className="eyebrow">YOUR LITTLE TRAIL</span><h2>Posts you’ve commented on</h2></div>
+            <button className="button button--outline" onClick={() => setPage("feed")}>Back to the feed</button>
+          </div>
+          {commentedError && <div className="alert-card" role="alert"><i className="bi bi-exclamation-circle" />{commentedError}</div>}
+          {commentedLoading && <div className="modal-loading"><span className="spinner-border" /> Finding your posts…</div>}
+          {!commentedLoading && !commentedError && commentedPosts.length === 0 && <div className="empty-state"><span>💬</span><h3>No comment threads yet.</h3><p>When you join a conversation, you’ll find it here.</p></div>}
+          <section className="thought-grid" aria-label="Posts you commented on">
+            {commentedPosts.map((post) => (
+              <div className="post-card-wrap" key={post.id}>
+                <ThoughtCard post={post} mode={mode} onOpen={() => void openPost(post.id, post)} onVote={(direction) => void changeFeedVote(post, direction)} onComments={() => void openPost(post.id, post)} />
+              </div>
+            ))}
+          </section>
+        </main>
+      ) : page === "my-posts" ? (
+        <main className="main-content my-posts-page">
+          <div className="feed-heading">
+            <div><span className="eyebrow">YOUR LITTLE CORNER</span><h2>Posts you’ve shared</h2></div>
+            <button className="button button--outline" onClick={() => setPage("feed")}>Back to the feed</button>
+          </div>
+          {myPostsError && <div className="alert-card" role="alert"><i className="bi bi-exclamation-circle" />{myPostsError}</div>}
+          {myPostsLoading && <div className="modal-loading"><span className="spinner-border" /> Finding your posts…</div>}
+          {!myPostsLoading && !myPostsError && myPosts.length === 0 && <div className="empty-state"><span>💭</span><h3>No thoughts shared yet.</h3><p>Your posts will show up here when you share them.</p></div>}
+          <section className="thought-grid" aria-label="Your posts">
+            {myPosts.map((post) => (
+              <div className="post-card-wrap" key={post.id}>
+                <ThoughtCard post={post} mode={mode} onOpen={() => void openPost(post.id, post)} onVote={(direction) => void changeFeedVote(post, direction)} onComments={() => void openPost(post.id, post)} />
+              </div>
+            ))}
+          </section>
         </main>
       ) : (
         <main className="about-page">
@@ -403,9 +656,14 @@ const renderMoodSelect = (id: string) => (
           <div className="modal-body">
             {detailLoading && <div className="modal-loading"><span className="spinner-border" /> <span>Finding that thought…</span></div>}
             {detailError && <div className="alert-card alert-card--modal" role="alert"><i className="bi bi-exclamation-circle" /> <span>{detailError}</span></div>}
-            {detail && <PostCard post={detail} mode={mode} onClick={() => undefined} compact />}
-            {detail && <p className="modal-footnote">left here anonymously, with care <span>♡</span></p>}
+            {detail && <PostDetails post={detail} mode={mode} user={user} themes={themes} onPostChange={updatePost} onAuthRequired={() => { setAuthError(""); setAuthOpen(true); }} />}
           </div>
+        </Modal>
+      )}
+
+      {authOpen && (
+        <Modal title="Account" onClose={() => setAuthOpen(false)} className="auth-modal">
+          <AuthDialog onSubmit={handleAuth} onClose={() => setAuthOpen(false)} busy={authBusy} error={authError} />
         </Modal>
       )}
 
@@ -417,7 +675,7 @@ const renderMoodSelect = (id: string) => (
                 <div><span className="eyebrow">JUST A LITTLE PREVIEW</span><h2>Your thought, up close</h2></div>
                 <button className="icon-button" onClick={() => setPreviewExpanded(false)} aria-label="Back to preview"><i className="bi bi-arrow-left" /></button>
               </div>
-              <PostCard post={previewPost} mode={previewMode} onClick={() => undefined} compact />
+              <ThoughtCard post={previewPost} mode={mode} onOpen={() => undefined} compact openable={false} />
               <p className="modal-footnote">this is how your thought will appear in the feed <span>♡</span></p>
             </>
           ) : isPreview ? (
@@ -426,12 +684,9 @@ const renderMoodSelect = (id: string) => (
                 <div><span className="eyebrow">JUST A LITTLE PREVIEW</span><h2>Looks like a thought.</h2></div>
                 <div className="preview-heading-actions">
                   <button className="preview-mode-toggle" 
-                  onClick={() => {
-                    setPreviewMode((current) => (current === "light" ? "dark" : "light"));
-                    toggleMode();
-                  }}
-                  aria-label={`Use ${previewMode === "light" ? "dark" : "light"} preview`}>
-                    <i className={`bi ${previewMode === "light" ? "bi-moon-stars-fill" : "bi-sun-fill"}`} aria-hidden="true" />
+                  onClick={toggleMode}
+                  aria-label={`Switch to ${mode === "light" ? "dark" : "light"} mode`}>
+                    <i className={`bi ${mode === "light" ? "bi-moon-stars-fill" : "bi-sun-fill"}`} aria-hidden="true" />
                   </button>
                   
                   {/* <button className="mode-toggle" aria-label={`Switch to ${mode === "light" ? "dark" : "light"} mode`} onClick={toggleMode}>
@@ -441,12 +696,12 @@ const renderMoodSelect = (id: string) => (
                   <button className="icon-button" onClick={() => setIsPreview(false)} aria-label="Back to edit"><i className="bi bi-pencil" /></button>
                 </div>
               </div>
-              <div className={`preview-card-wrap preview-${previewMode}`}>
-                <PostCard post={previewPost} mode={previewMode} onClick={() => setPreviewExpanded(true)} />
+              <div className={`preview-card-wrap preview-${mode}`}>
+                <ThoughtCard post={previewPost} mode={mode} onOpen={() => setPreviewExpanded(true)} />
               </div>
 
               <div className="preview-mood-control">
-                {renderMoodSelect("preview-post-theme")}
+                {renderThemeControls("preview-post-theme")}
                 {themesError && (
                   <div className="field-error theme-error">
                     {themesError}{" "}
@@ -473,7 +728,7 @@ const renderMoodSelect = (id: string) => (
             <>
               <div className="modal-heading">
                 <div>
-                  <span className="eyebrow">{formError ? "ONE LAST CHECK" : "share with care ❣️"}</span>
+                  <span className="eyebrow">{formError ? "ONE LAST CHECK" : "CREATE A THOUGHT"}</span>
                   <h2>{formError ? "Let’s get it just right" : "What’s on your mind?"}</h2>
                 </div>
                 <button className="icon-button" onClick={() => setCreateOpen(false)} aria-label="Close"><i className="bi bi-x-lg" /></button>
@@ -488,16 +743,46 @@ const renderMoodSelect = (id: string) => (
                 <div className="form-row-custom">
                   <div className="emoji-field">
                     <label className="form-label-custom" htmlFor="post-emoji">Add an emoji <span>optional</span></label>
-                    <input id="post-emoji" className={`input-custom emoji-input ${!emojiIsValid ? "input-invalid" : ""}`} value={draft.badgeEmoji} maxLength={16} placeholder="✨" onChange={(event) => setDraft({ ...draft, badgeEmoji: event.target.value.trim() })} />
+                    <div className="emoji-picker-control" ref={emojiPickerRef}>
+                      <input id="post-emoji" className={`input-custom emoji-input ${!emojiIsValid ? "input-invalid" : ""}`} value={draft.badgeEmoji} readOnly placeholder="✨" onFocus={() => setEmojiPickerOpen(true)} onClick={() => setEmojiPickerOpen(true)} />
+                      <button
+                        type="button"
+                        className="emoji-picker-trigger"
+                        aria-label="Choose an emoji"
+                        aria-expanded={emojiPickerOpen}
+                        onClick={() => setEmojiPickerOpen((open) => !open)}
+                      >
+                        <i className="bi bi-emoji-smile" aria-hidden="true" />
+                      </button>
+                      {emojiPickerOpen && (
+                        <div className="emoji-picker-popover">
+                          <Suspense fallback={<div className="emoji-picker-loading">Loading emoji…</div>}>
+                            <EmojiPicker
+                              width="100%"
+                              height={340}
+                              theme={mode}
+                              skinTonesDisabled
+                              autoFocusSearch={false}
+                              previewConfig={{ showPreview: false }}
+                              className="thought-emoji-picker"
+                              onEmojiClick={(selection) => {
+                                setDraft((current) => ({ ...current, badgeEmoji: selection.emoji }));
+                                setEmojiPickerOpen(false);
+                              }}
+                            />
+                          </Suspense>
+                        </div>
+                      )}
+                    </div>
                     {!emojiIsValid && <span className="field-error">Please enter one emoji.</span>}
                   </div>
-                  {renderMoodSelect("preview-post-theme")}
+                  {renderThemeControls("preview-post-theme")}
                 </div>
                 {formError && <div className="field-error form-error" role="alert">{formError}</div>}
               </div>
               <div className="modal-footer-custom">
                 <button className="button button--text" onClick={() => setCreateOpen(false)}>Cancel</button>
-                <button className="button button--primary" disabled={!canPreview} onClick={() => { setFormError(""); setPreviewExpanded(false); setPreviewMode(mode); setIsPreview(true); }}>
+                <button className="button button--primary" disabled={!canPreview} onClick={() => { setFormError(""); setPreviewExpanded(false); setIsPreview(true); }}>
                   Preview <i className="bi bi-arrow-right" aria-hidden="true" />
                 </button>
               </div>
