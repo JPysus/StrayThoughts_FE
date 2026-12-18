@@ -485,8 +485,6 @@ const renderThemeControls = (id: string) => (
 
           <div className="feed-heading">
             <div>
-              <span className="eyebrow">A GENTLE SCROLL</span>
-              <h2>Fresh from the brain <span>🧠</span></h2>
               <span className="feed-heading__note"><span className="online-dot" /> anonymous thoughts </span>
             </div>
           </div>
@@ -672,7 +670,7 @@ const renderThemeControls = (id: string) => (
           {previewExpanded ? (
             <>
               <div className="modal-heading">
-                <div><span className="eyebrow">JUST A LITTLE PREVIEW</span><h2>Your thought, up close</h2></div>
+                <div><span className="eyebrow">PREVIEW</span><h2>Your thought, up close</h2></div>
                 <button className="icon-button" onClick={() => setPreviewExpanded(false)} aria-label="Back to preview"><i className="bi bi-arrow-left" /></button>
               </div>
               <ThoughtCard post={previewPost} mode={mode} onOpen={() => undefined} compact openable={false} />
@@ -681,7 +679,7 @@ const renderThemeControls = (id: string) => (
           ) : isPreview ? (
             <>
               <div className="modal-heading">
-                <div><span className="eyebrow">JUST A LITTLE PREVIEW</span><h2>Looks like a thought.</h2></div>
+                <div><span className="eyebrow">PREVIEW</span><h2>Looks like a thought.</h2></div>
                 <div className="preview-heading-actions">
                   <button className="preview-mode-toggle" 
                   onClick={toggleMode}
