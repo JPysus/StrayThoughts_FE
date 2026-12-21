@@ -1,5 +1,6 @@
 import type { CSSProperties } from "react";
 import type { Post, Theme, VoteValue } from "../api";
+import { decodeHtmlEntities } from "../lib/decodeHtmlEntities";
 import { ThemeAnimation } from "./ThemeAnimation";
 
 type ColorMode = "light" | "dark";
@@ -19,13 +20,6 @@ function postPalette(theme: Theme | null, mode: ColorMode): CSSProperties {
     "--post-border": mode === "dark" ? theme.darkBorder : theme.lightBorder,
     "--post-text": mode === "dark" ? theme.darkText : theme.lightText,
   } as CSSProperties;
-}
-
-function decodeHtmlEntities(text: string): string {
-  if (!text || !text.includes("&")) return text;
-  const textarea = document.createElement("textarea");
-  textarea.innerHTML = text;
-  return textarea.value;
 }
 
 export default function ThoughtCard({ post, mode, onOpen, onVote, onComments, compact = false, openable = true }: {

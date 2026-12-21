@@ -15,6 +15,7 @@ import {
   type User,
   type VoteValue,
 } from "../api";
+import { decodeHtmlEntities } from "../lib/decodeHtmlEntities";
 import ThoughtCard from "./ThoughtCard";
 
 type CommentSort = "top" | "newest" | "controversial";
@@ -213,7 +214,7 @@ export default function PostDetails({ post: initialPost, mode, user, themes, onP
       <div className="comment-topline">
         <strong>{comment.username}</strong><time>{new Date(comment.createdDate).toLocaleString()}</time>
       </div>
-      <p className={comment.deleted ? "comment-deleted" : ""}>{comment.deleted ? "This comment has been deleted." : comment.text}</p>
+      <p className={comment.deleted ? "comment-deleted" : ""}>{comment.deleted ? "This comment has been deleted." : decodeHtmlEntities(comment.text)}</p>
       <div className="comment-actions">
         {!comment.deleted && (
           <>
